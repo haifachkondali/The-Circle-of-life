@@ -1,0 +1,17 @@
+{
+  "scenarios": {
+    "easy":    { "predators": 2, "preys": 15 },
+    "balance": { "predators": 5, "preys": 20 },
+    "hard":    { "predators": 8, "preys": 10 }
+  },
+
+  "defaults": {
+    "scenario": "balance",
+    "H": 5,
+    "R": 15,
+    "initial_grass": 100,
+    "tick_delay": 0.5,
+    "grass_growth_normal": 2,
+    "grass_growth_drought": -1
+  }
+}
