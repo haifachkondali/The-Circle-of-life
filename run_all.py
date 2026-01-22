@@ -3,7 +3,10 @@ import subprocess
 import sys
 
 def main():
-    subprocess.run([sys.executable, "display.py"])
+    try:
+        subprocess.run([sys.executable, "display.py"])
+    except KeyboardInterrupt:
+        pass
 
 if __name__ == "__main__":
     main()
