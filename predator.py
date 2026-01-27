@@ -6,11 +6,10 @@ import random
 import threading
 import queue
 
+from ipc_sysv import open_shared_memory, open_semaphore, wb_unpack, WHITEBOARD_SIZE
+
 HOST = "127.0.0.1"
 PORT = 50000
-
-H_DEFAULT = 5
-R_DEFAULT = 15
 
 
 class Predator:
@@ -19,77 +18,79 @@ class Predator:
         self.active = False
 
         self.conn = None
-        self.f_in = None
+        self.f = None
+        self.ack_q = queue.Queue()
 
-        self.H = H_DEFAULT
-        self.R = R_DEFAULT
+        self.shm = None
+        self.sem = None
 
-        # paramètres “jeu”
-        self.metabolism_cost = 1.0
-        self.eat_gain = 4.0
-        self.tick_sleep = 0.7
+        self.H = 5
+        self.R = 15
+        self.last_tick_s = 0.5
 
-        # ✅ ACK pipeline
-        self._in_q: "queue.Queue[str]" = queue.Queue()
-        self._stop = threading.Event()
+    def connect_whiteboard(self):
+        self.shm = open_shared_memory(retries=None, delay=0.05)
+        self.sem = open_semaphore(retries=None, delay=0.05)
+
+    def read_whiteboard(self):
+        self.sem.acquire()
+        try:
+            raw = self.shm.read(WHITEBOARD_SIZE, offset=0)
+        finally:
+            self.sem.release()
+        return wb_unpack(raw)
 
     def connect_env(self):
         self.conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.conn.connect((HOST, PORT))
+        self.conn.settimeout(1.0)
+        self.f = self.conn.makefile("r", encoding="utf-8", newline="\n")
 
         self.send(f"TYPE predator PID {os.getpid()} ENERGY {self.energy}")
 
-        self.f_in = self.conn.makefile("r", encoding="utf-8", newline="\n")
-
-        # ✅ thread lecteur (ne bloque pas le tick)
-        t = threading.Thread(target=self._reader_loop, daemon=True)
-        t.start()
-
-    def _reader_loop(self):
-        """
-        Lit en continu les messages env->predator (EAT_OK / EAT_FAIL)
-        et les met en queue.
-        """
-        try:
-            while not self._stop.is_set():
-                line = self.f_in.readline()
-                if not line:
-                    break
-                msg = line.strip()
-                # on accepte seulement les ACK connus
-                if msg in ("EAT_OK", "EAT_FAIL"):
-                    self._in_q.put(msg)
-        except Exception:
-            pass
-
     def send(self, msg: str):
         if self.conn:
-            try:
-                self.conn.sendall((msg + "\n").encode("utf-8"))
-            except Exception:
-                pass
+            self.conn.sendall((msg + "\n").encode("utf-8"))
 
-    def wait_ack(self, timeout=0.5):
-        """
-        Attend un ACK (EAT_OK/EAT_FAIL) depuis la queue.
-        Retourne str ou None.
-        """
+    def listen_env(self):
+        while True:
+            try:
+                line = self.f.readline()
+            except Exception:
+                break
+            if not line:
+                break
+            self.ack_q.put(line.strip())
+
+    def wait_ack(self, timeout=0.3):
         try:
-            return self._in_q.get(timeout=timeout)
+            return self.ack_q.get(timeout=timeout)
         except queue.Empty:
             return None
 
     def step(self):
-        # 1) métabolisme
-        self.energy -= self.metabolism_cost
-        self.send(f"UPDATE_ENERGY_PREDATOR -{self.metabolism_cost}")
+        wb = self.read_whiteboard()
+        self.H = wb.H
+        self.R = wb.R
+        self.last_tick_s = max(0.01, float(wb.tick_ms) / 1000.0)
 
-        if self.energy < 0:
-            self.send(f"DIE_PREDATOR ENERGY {self.energy}")
+        # ===================== S2: METABOLISM CLAMP =====================
+        before = self.energy
+        after = before - 1.0
+        if after <= 0.0:
+            delta = -before
+            self.energy = 0.0
+            if delta != 0.0:
+                self.send(f"UPDATE_ENERGY_PREDATOR {delta}")
+            self.send("DIE_PREDATOR ENERGY 0")
             self.send("BYE")
             return False
+        else:
+            self.energy = after
+            self.send("UPDATE_ENERGY_PREDATOR -1")
+        # ================================================================
 
-        # 2) état actif/passif + reproduction
+        # Active/passive + reproduction
         if self.energy < self.H:
             self.active = True
         elif self.energy > self.R:
@@ -102,36 +103,34 @@ class Predator:
         else:
             self.active = False
 
-        # 3) chasse si actif : EAT_PREY + attendre ACK
+        # Hunting (avec ACK)
         if self.active:
-            # ✅ on purge les vieux ACK (au cas où)
-            while True:
-                try:
-                    self._in_q.get_nowait()
-                except queue.Empty:
-                    break
-
             self.send("EAT_PREY")
-
-            ack = self.wait_ack(timeout=0.6)
+            ack = self.wait_ack(timeout=min(0.3, self.last_tick_s))
             if ack == "EAT_OK":
-                self.energy += self.eat_gain
-                self.send(f"UPDATE_ENERGY_PREDATOR {self.eat_gain}")
-            # EAT_FAIL ou None => rien
+                self.energy += 4.0
+                self.send("UPDATE_ENERGY_PREDATOR 4")
 
         return True
 
     def run(self):
+        self.connect_whiteboard()
         self.connect_env()
+
+        t = threading.Thread(target=self.listen_env, daemon=True)
+        t.start()
+
         try:
-            while True:
-                if not self.step():
-                    break
-                time.sleep(self.tick_sleep)
+            while self.step():
+                time.sleep(self.last_tick_s)
         except (BrokenPipeError, ConnectionResetError, KeyboardInterrupt):
             pass
         finally:
-            self._stop.set()
+            try:
+                if self.f:
+                    self.f.close()
+            except Exception:
+                pass
             try:
                 if self.conn:
                     self.conn.close()
@@ -139,9 +138,5 @@ class Predator:
                 pass
 
 
-def main():
-    Predator(energy=10.0).run()
-
-
 if __name__ == "__main__":
-    main()
+    Predator(energy=10.0).run()

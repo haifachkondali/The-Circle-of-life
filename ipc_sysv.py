@@ -12,9 +12,9 @@ SEM_KEY = 0x5678
 MQ_ENV_TO_DISPLAY_KEY = 0x1357
 MQ_DISPLAY_TO_ENV_KEY = 0x2468
 
-# Whiteboard format : 6 int32
-# H, R, nb_predators, nb_preys, grass, drought_flag
-STRUCT_FMT = "iiiiii"
+# Whiteboard format : 7 int32
+# H, R, nb_predators, nb_preys, grass, drought_flag, tick_ms
+STRUCT_FMT = "iiiiiii"
 WHITEBOARD_SIZE = struct.calcsize(STRUCT_FMT)
 
 
@@ -26,6 +26,7 @@ class Whiteboard:
     nb_preys: int
     grass: int
     drought: int  # 0/1
+    tick_ms: int  # ✅ NEW (ms)
 
 
 def wb_pack(wb: Whiteboard) -> bytes:
@@ -34,12 +35,13 @@ def wb_pack(wb: Whiteboard) -> bytes:
         int(wb.H), int(wb.R),
         int(wb.nb_predators), int(wb.nb_preys),
         int(wb.grass), int(wb.drought),
+        int(wb.tick_ms),
     )
 
 
 def wb_unpack(data: bytes) -> Whiteboard:
-    H, R, npred, nprey, grass, drought = struct.unpack(STRUCT_FMT, data)
-    return Whiteboard(H, R, npred, nprey, grass, drought)
+    H, R, npred, nprey, grass, drought, tick_ms = struct.unpack(STRUCT_FMT, data)
+    return Whiteboard(H, R, npred, nprey, grass, drought, tick_ms)
 
 
 # ---------------- SYSV OBJECTS HELPERS ----------------
@@ -151,7 +153,6 @@ def open_message_queue(key: int, retries: int | None = 200, delay: float = 0.05)
         except sysv_ipc.ExistentialError:
             time.sleep(delay)
 
-    # dernier essai : lève l'exception si ça n'existe toujours pas
     return sysv_ipc.MessageQueue(key)
 
 

@@ -70,21 +70,28 @@ def start_individuals(individuals):
         spawn_prey(individuals)
 
 
+def stop_everything(mq_from_display, stop_event):
+    # STOP env
+    try:
+        mq_send_json(mq_from_display, {"cmd": "STOP"})
+    except Exception:
+        pass
+    stop_event.set()
+
+
 def input_thread(stop_event, mq_from_display, get_env_pid, individuals):
     while not stop_event.is_set():
         try:
             cmd = input().strip().lower()
         except (EOFError, KeyboardInterrupt):
-            mq_send_json(mq_from_display, {"cmd": "STOP"})
-            stop_event.set()
+            stop_everything(mq_from_display, stop_event)
             break
 
         if not cmd:
             continue
 
         if cmd == "q":
-            mq_send_json(mq_from_display, {"cmd": "STOP"})
-            stop_event.set()
+            stop_everything(mq_from_display, stop_event)
 
         elif cmd == "d":
             pid = get_env_pid()
@@ -94,27 +101,64 @@ def input_thread(stop_event, mq_from_display, get_env_pid, individuals):
                 except Exception:
                     pass
 
-        elif cmd == "h": mq_send_json(mq_from_display, {"cmd": "INC_H"})
-        elif cmd == "j": mq_send_json(mq_from_display, {"cmd": "DEC_H"})
-        elif cmd == "r": mq_send_json(mq_from_display, {"cmd": "INC_R"})
-        elif cmd == "f": mq_send_json(mq_from_display, {"cmd": "DEC_R"})
+        elif cmd == "h":
+            mq_send_json(mq_from_display, {"cmd": "INC_H"})
+        elif cmd == "j":
+            mq_send_json(mq_from_display, {"cmd": "DEC_H"})
+        elif cmd == "r":
+            mq_send_json(mq_from_display, {"cmd": "INC_R"})
+        elif cmd == "f":
+            mq_send_json(mq_from_display, {"cmd": "DEC_R"})
 
-        # ✅ CHANGEMENT: p/o spawn des vrais process
         elif cmd == "p":
             spawn_predator(individuals)
         elif cmd == "o":
             spawn_prey(individuals)
 
-        elif cmd == "+": mq_send_json(mq_from_display, {"cmd": "FASTER"})
-        elif cmd == "-": mq_send_json(mq_from_display, {"cmd": "SLOWER"})
-        elif cmd == "g": mq_send_json(mq_from_display, {"cmd": "INC_GRASS_NORMAL"})
-        elif cmd == "b": mq_send_json(mq_from_display, {"cmd": "DEC_GRASS_NORMAL"})
-        elif cmd == "y": mq_send_json(mq_from_display, {"cmd": "INC_GRASS_DROUGHT"})
-        elif cmd == "n": mq_send_json(mq_from_display, {"cmd": "DEC_GRASS_DROUGHT"})
+        elif cmd == "+":
+            mq_send_json(mq_from_display, {"cmd": "FASTER"})
+        elif cmd == "-":
+            mq_send_json(mq_from_display, {"cmd": "SLOWER"})
+        elif cmd == "g":
+            mq_send_json(mq_from_display, {"cmd": "INC_GRASS_NORMAL"})
+        elif cmd == "b":
+            mq_send_json(mq_from_display, {"cmd": "DEC_GRASS_NORMAL"})
+        elif cmd == "y":
+            mq_send_json(mq_from_display, {"cmd": "INC_GRASS_DROUGHT"})
+        elif cmd == "n":
+            mq_send_json(mq_from_display, {"cmd": "DEC_GRASS_DROUGHT"})
+
+
+def terminate_individuals(individuals, gentle_timeout=1.0):
+    # 1) terminate
+    for p in individuals:
+        try:
+            if p.poll() is None:
+                p.terminate()
+        except Exception:
+            pass
+
+    # 2) wait a bit
+    deadline = time.time() + gentle_timeout
+    for p in individuals:
+        try:
+            remaining = max(0.0, deadline - time.time())
+            if remaining > 0:
+                p.wait(timeout=remaining)
+        except Exception:
+            pass
+
+    # 3) kill if still alive
+    for p in individuals:
+        try:
+            if p.poll() is None:
+                p.kill()
+        except Exception:
+            pass
 
 
 def main():
-    print("Waiting for Environment (SysV MQ)...")
+    print("Waiting for Environment (SysV MQ).")
     mq_to_display = open_message_queue(MQ_ENV_TO_DISPLAY_KEY, retries=None, delay=0.1)
     mq_from_display = open_message_queue(MQ_DISPLAY_TO_ENV_KEY, retries=None, delay=0.1)
 
@@ -137,11 +181,21 @@ def main():
     last_print = 0.0
     interval = 1.0
 
-    print("Simulation started...")
+    print("Simulation started.")
 
     try:
         while True:
+            # si q -> on attend END proprement
             if stop_event.is_set():
+                # on attend END max 2s
+                end_deadline = time.time() + 2.0
+                while time.time() < end_deadline:
+                    try:
+                        obj, _ = mq_recv_json(mq_to_display, block=False)
+                        if obj.get("msg") == "END":
+                            break
+                    except Exception:
+                        time.sleep(0.05)
                 break
 
             obj, _ = mq_recv_json(mq_to_display, block=True)
@@ -166,7 +220,7 @@ def main():
                     def print_row(text):
                         visual_len = 0
                         for char in text:
-                            if char in ["🦁", "🦓", "🌱", "☀️","🌧️"]:
+                            if char in ["🦁", "🦓", "🌱", "☀️", "🌧️"]:
                                 visual_len += 2
                             elif char == '\ufe0f':
                                 pass
@@ -188,49 +242,35 @@ def main():
                         print("╚" + "═" * (BOX_WIDTH - 2) + "╝")
 
                     print_top("THE CIRCLE OF LIFE")
-
                     fast_txt = "(FAST)" if data['tick_delay'] < 0.3 else ""
                     print_row(f"TICK: {data['tick']:<6} | DELAY: {data['tick_delay']:.2f}s {fast_txt}")
-
                     print_sep()
 
                     p_bar = "█" * min(15, data['nb_predators'])
                     pr_bar = "▒" * min(15, data['nb_preys'])
                     g_bar = "░" * min(15, int(data['grass'] / 5))
-
                     print_row(f"🦁 PREDATORS : {data['nb_predators']:<3} {p_bar}")
                     print_row(f"🦓 PREYS     : {data['nb_preys']:<3} {pr_bar}")
                     print_row(f"🌱 GRASS     : {data['grass']:<3} {g_bar}")
-
                     print_sep()
 
                     clim = "DROUGHT ☀️ " if data['drought'] else "NORMAL 🌧️  "
                     print_row(f"CLIMATE: {clim}")
                     print_row(f"Growth -> Normal: {data['grass_growth_normal']:<2} | Drought: {data['grass_growth_drought']:<2}")
-
                     print_sep()
 
                     print_row(f"Avg Energy   : 🦁 {data['avg_pred_energy']:<5.1f} | 🦓 {data['avg_prey_energy']:<5.1f}")
                     print_row(f"Births/Deaths: 🦁 {data['pred_births']}/{data['pred_deaths']}   | 🦓 {data['prey_births']}/{data['prey_deaths']}")
-
                     print_sep()
 
                     print_row(f"[H] Hunger Thresh : {data['H']:<3} | [R] Reprod Thresh : {data['R']:<3}")
-
                     print_bot()
-                    print(f" [CMD] Quit:q | Drought:d | Speed:+/- | Add:p/o | H:h/j | R:r/f")
+                    print(" [CMD] Quit:q | Drought:d | Speed:+/- | Add:p/o | H:h/j | R:r/f")
                     print(" Enter command: ", end="", flush=True)
 
-    except KeyboardInterrupt:
-        mq_send_json(mq_from_display, {"cmd": "STOP"})
-        stop_event.set()
-
     finally:
-        for p in individuals:
-            try:
-                p.terminate()
-            except Exception:
-                pass
+        print("\nCleaning up...")
+        terminate_individuals(individuals, gentle_timeout=1.0)
         print("Bye! 👋")
 
 

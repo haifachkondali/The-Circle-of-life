@@ -4,6 +4,7 @@ import socket
 import time
 import random
 import threading
+import queue
 
 from ipc_sysv import open_shared_memory, open_semaphore, wb_unpack, WHITEBOARD_SIZE
 
@@ -16,6 +17,7 @@ class Prey:
         self.energy = float(energy)
 
         self.conn = None
+        self.f = None
         self.shm = None
         self.sem = None
 
@@ -26,8 +28,10 @@ class Prey:
         self.killed = False
         self._lock = threading.Lock()
 
+        self.ack_q = queue.Queue()
+        self.last_tick_s = 0.5  # fallback
+
     def connect_whiteboard(self):
-        # ✅ retries=None supporté => attend indéfiniment SHM/SEM
         self.shm = open_shared_memory(retries=None, delay=0.05)
         self.sem = open_semaphore(retries=None, delay=0.05)
 
@@ -42,21 +46,35 @@ class Prey:
     def connect_env(self):
         self.conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.conn.connect((HOST, PORT))
+        self.conn.settimeout(1.0)
+        self.f = self.conn.makefile("r", encoding="utf-8", newline="\n")
         self.send(f"TYPE prey PID {os.getpid()} ENERGY {self.energy}")
 
     def send(self, msg: str):
         self.conn.sendall((msg + "\n").encode("utf-8"))
 
     def listen_env(self):
-        f = self.conn.makefile("r", encoding="utf-8", newline="\n")
         while True:
-            line = f.readline()
+            try:
+                line = self.f.readline()
+            except Exception:
+                break
             if not line:
                 break
-            if line.strip() == "KILL":
+
+            msg = line.strip()
+            if msg == "KILL":
                 with self._lock:
                     self.killed = True
                 break
+
+            self.ack_q.put(msg)
+
+    def wait_ack(self, timeout=0.3):
+        try:
+            return self.ack_q.get(timeout=timeout)
+        except queue.Empty:
+            return None
 
     def die_clean(self):
         if self.is_active:
@@ -87,23 +105,40 @@ class Prey:
         self.H = wb.H
         self.R = wb.R
 
-        self.energy -= 1.0
-        self.send("UPDATE_ENERGY_PREY -1")
+        # ✅ tick sync
+        self.last_tick_s = max(0.01, float(wb.tick_ms) / 1000.0)
+
+        # ===================== S2: METABOLISM CLAMP =====================
+        # Au lieu de faire energy -= 1 puis mourir en négatif,
+        # on consomme au max ce qui reste pour atteindre 0.
+        before = self.energy
+        after = before - 1.0
+        if after <= 0.0:
+            # on ne retire que "before"
+            delta = -before
+            self.energy = 0.0
+            if delta != 0.0:
+                self.send(f"UPDATE_ENERGY_PREY {delta}")
+            return self.die_clean()
+        else:
+            self.energy = after
+            self.send("UPDATE_ENERGY_PREY -1")
+        # ================================================================
 
         now_active = (self.energy < self.H)
         if now_active != self.is_active:
             self.is_active = now_active
             self.send(f"SET_ACTIVE_PREY {1 if self.is_active else 0}")
 
-        if self.energy < 0:
-            return self.die_clean()
-
-        if self.energy < self.H:
-            if wb.grass > 0:
-                self.send("EAT_GRASS")
+        # Grazing (avec ACK)
+        if self.energy < self.H and wb.grass > 0:
+            self.send("EAT_GRASS")
+            ack = self.wait_ack(timeout=min(0.3, self.last_tick_s))
+            if ack == "GRASS_OK":
                 self.energy += 3.0
                 self.send("UPDATE_ENERGY_PREY 3")
 
+        # Repro
         elif self.energy > self.R:
             if random.random() < 0.3:
                 child_e = self.energy / 2.0
@@ -122,12 +157,18 @@ class Prey:
 
         try:
             while self.step():
-                time.sleep(0.5)
+                time.sleep(self.last_tick_s)  # ✅ sync avec env
         except (BrokenPipeError, ConnectionResetError, KeyboardInterrupt):
             pass
         finally:
             try:
-                self.conn.close()
+                if self.f:
+                    self.f.close()
+            except Exception:
+                pass
+            try:
+                if self.conn:
+                    self.conn.close()
             except Exception:
                 pass
 

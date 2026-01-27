@@ -1,6 +1,6 @@
 {
   "scenarios": {
-    "easy":    { "predators": 2, "preys": 15 },
+    "easy":    { "predators": 5, "preys": 15 },
     "balance": { "predators": 5, "preys": 20 },
     "hard":    { "predators": 8, "preys": 10 }
   },
