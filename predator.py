@@ -1,111 +1,87 @@
 # predator.py
+import os
 import socket
 import time
 import random
 import threading
 import argparse
-from queue import Queue, Empty
-
-from ipc_sysv import open_shared_memory, open_semaphore, wb_unpack, WHITEBOARD_SIZE
 
 HOST = "127.0.0.1"
 PORT = 50000
 
+H_DEFAULT = 5
+R_DEFAULT = 15
+
 
 class Predator:
-    def __init__(self, energy=10.0):
-        self.energy = float(energy)
+    def __init__(self, energy=10):
+        self.energy = energy
         self.active = False
-        self.conn: socket.socket | None = None
-
-        # Thresholds come from env whiteboard
-        self.H = 5
-        self.R = 15
-        self.tick_delay = 0.5  # seconds (from wb.tick_ms)
+        self.conn = None
+        self.H = H_DEFAULT
+        self.R = R_DEFAULT
 
         self._stop = threading.Event()
-        self._listener_thread: threading.Thread | None = None
-        self._eat_results: "Queue[bool]" = Queue()
-
-        # SysV whiteboard access (wait indefinitely until env creates them)
-        self.shm = open_shared_memory(retries=None, delay=0.05)
-        self.sem = open_semaphore(retries=None, delay=0.05)
-
-    def _refresh_from_whiteboard(self):
-        self.sem.acquire()
-        try:
-            data = self.shm.read(WHITEBOARD_SIZE, 0)
-        finally:
-            self.sem.release()
-
-        wb = wb_unpack(data)
-        self.H = int(wb.H)
-        self.R = int(wb.R)
-        self.tick_delay = max(0.05, int(wb.tick_ms) / 1000.0)
+        self._killed = threading.Event()  # pas vraiment utilisé pour predator, mais pratique
 
     def connect_env(self):
         self.conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.conn.connect((HOST, PORT))
-        self.conn.settimeout(1.0)
+        msg = f"TYPE predator PID {os.getpid()} ENERGY {self.energy}\n"
+        self.conn.sendall(msg.encode("utf-8"))
 
-        msg = f"TYPE predator ENERGY {self.energy}\n"
-        self.conn.sendall(msg.encode())
-
-        self._listener_thread = threading.Thread(target=self._listen_env, daemon=True)
-        self._listener_thread.start()
+        t = threading.Thread(target=self._listen_env, daemon=True)
+        t.start()
 
     def _listen_env(self):
-        assert self.conn is not None
+        # read lines: STOP / KILL
         buf = b""
         try:
+            self.conn.settimeout(0.5)
             while not self._stop.is_set():
                 try:
-                    chunk = self.conn.recv(4096)
-                    if not chunk:
+                    data = self.conn.recv(1024)
+                    if not data:
                         self._stop.set()
                         break
-                    buf += chunk
+                    buf += data
                 except socket.timeout:
                     continue
+                except OSError:
+                    self._stop.set()
+                    break
 
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
-                    msg = line.decode(errors="replace").strip()
-                    if not msg:
-                        continue
-
-                    if msg == "STOP":
+                    cmd = line.decode("utf-8", "replace").strip().upper()
+                    if cmd == "STOP":
                         self._stop.set()
                         return
-                    if msg == "EAT_OK":
-                        self._eat_results.put(True)
-                    elif msg == "EAT_FAIL":
-                        self._eat_results.put(False)
+                    if cmd == "KILL":
+                        # par sécurité: si env envoie KILL par erreur, on arrête aussi
+                        self._killed.set()
+                        self._stop.set()
+                        return
         except Exception:
             self._stop.set()
 
     def send(self, msg: str):
-        if not self.conn:
-            return
         try:
-            self.conn.sendall((msg + "\n").encode())
-        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.conn.sendall((msg + "\n").encode("utf-8"))
+        except Exception:
             self._stop.set()
 
     def step(self):
-        # Sync thresholds + tick speed with env
-        self._refresh_from_whiteboard()
-
-        # 1) Metabolism
+        # 1) metabolism
         self.energy -= 1
         self.send("UPDATE_ENERGY_PREDATOR -1")
 
         if self.energy < 0:
-            self.send(f"DIE_PREDATOR ENERGY {self.energy}")
+            self.send("DIE_PREDATOR")
             self.send("BYE")
             return False
 
-        # 2) State
+        # 2) state logic
         if self.energy < self.H:
             self.active = True
         elif self.energy > self.R:
@@ -118,17 +94,11 @@ class Predator:
         else:
             self.active = False
 
-        # 3) Hunt if active: gain only if EAT_OK
-        if self.active:
+        # 3) hunting
+        if self.active and random.random() < 0.5:
             self.send("EAT_PREY")
-            try:
-                ok = self._eat_results.get(timeout=0.25)
-            except Empty:
-                ok = False
-
-            if ok:
-                self.energy += 4
-                self.send("UPDATE_ENERGY_PREDATOR 4")
+            self.energy += 5
+            self.send("UPDATE_ENERGY_PREDATOR 5")
 
         return True
 
@@ -136,26 +106,21 @@ class Predator:
         self.connect_env()
         try:
             while not self._stop.is_set():
-                alive = self.step()
-                if not alive:
+                if not self.step():
                     break
-                time.sleep(self.tick_delay)
-        except KeyboardInterrupt:
-            pass
+                time.sleep(0.5)
         finally:
             try:
-                if self.conn:
-                    self.conn.close()
+                self.conn.close()
             except Exception:
                 pass
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--energy", type=float, default=10.0)
-    args = parser.parse_args()
-
-    Predator(energy=args.energy).run()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--energy", type=float, default=10.0)
+    args = ap.parse_args()
+    Predator(energy=float(args.energy)).run()
 
 
 if __name__ == "__main__":
