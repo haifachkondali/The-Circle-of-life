@@ -168,6 +168,7 @@ def main():
     stop_event = threading.Event()
 
     env_pid_holder = {"pid": None}
+
     def get_env_pid():
         return env_pid_holder["pid"]
 
@@ -246,11 +247,16 @@ def main():
                     print_row(f"TICK: {data['tick']:<6} | DELAY: {data['tick_delay']:.2f}s {fast_txt}")
                     print_sep()
 
+                    # ✅ NEW: actifs (si pas présent -> 0)
+                    pred_active = int(data.get("nb_predators_active", 0))
+                    prey_active = int(data.get("nb_preys_active", 0))
+
                     p_bar = "█" * min(15, data['nb_predators'])
                     pr_bar = "▒" * min(15, data['nb_preys'])
                     g_bar = "░" * min(15, int(data['grass'] / 5))
-                    print_row(f"🦁 PREDATORS : {data['nb_predators']:<3} {p_bar}")
-                    print_row(f"🦓 PREYS     : {data['nb_preys']:<3} {pr_bar}")
+
+                    print_row(f"🦁 PREDATORS : {data['nb_predators']:<3} (act:{pred_active:<2}) {p_bar}")
+                    print_row(f"🦓 PREYS     : {data['nb_preys']:<3} (act:{prey_active:<2}) {pr_bar}")
                     print_row(f"🌱 GRASS     : {data['grass']:<3} {g_bar}")
                     print_sep()
 
@@ -262,7 +268,7 @@ def main():
                     # Averages (existing)
                     print_row(f"Avg Energy   : 🦁 {data['avg_pred_energy']:<5.1f} | 🦓 {data['avg_prey_energy']:<5.1f}")
 
-                    # NEW: Min/Max energy (if provided by env)
+                    # Min/Max energy
                     min_pred = data.get("min_pred_energy", 0.0)
                     max_pred = data.get("max_pred_energy", 0.0)
                     min_prey = data.get("min_prey_energy", 0.0)

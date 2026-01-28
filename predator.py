@@ -5,6 +5,9 @@ import time
 import random
 import threading
 import argparse
+import queue
+
+from ipc_sysv import open_shared_memory, open_semaphore, wb_unpack
 
 HOST = "127.0.0.1"
 PORT = 50000
@@ -22,7 +25,15 @@ class Predator:
         self.R = R_DEFAULT
 
         self._stop = threading.Event()
-        self._killed = threading.Event()  # pas vraiment utilisé pour predator, mais pratique
+        self._killed = threading.Event()
+
+        # mailbox des réponses env pour la chasse
+        self._eat_responses = queue.SimpleQueue()
+
+        # SysV SHM + semaphore (paramètres partagés)
+        self._shm = None
+        self._sem = None
+        self._tick_delay = 0.5  # fallback
 
     def connect_env(self):
         self.conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -30,11 +41,32 @@ class Predator:
         msg = f"TYPE predator PID {os.getpid()} ENERGY {self.energy}\n"
         self.conn.sendall(msg.encode("utf-8"))
 
+        # ouvrir SHM/SEM (attend indéfiniment: l'env doit exister)
+        self._shm = open_shared_memory(retries=None, delay=0.05)
+        self._sem = open_semaphore(retries=None, delay=0.05)
+
         t = threading.Thread(target=self._listen_env, daemon=True)
         t.start()
 
+    def _refresh_params_from_shm(self):
+        """Met à jour H/R/tick depuis la whiteboard SysV."""
+        if self._shm is None or self._sem is None:
+            return
+        try:
+            self._sem.acquire()
+            try:
+                raw = self._shm.read()
+            finally:
+                self._sem.release()
+
+            wb = wb_unpack(raw)
+            self.H = int(wb.H)
+            self.R = int(wb.R)
+            self._tick_delay = max(0.05, int(wb.tick_ms) / 1000.0)
+        except Exception:
+            pass
+
     def _listen_env(self):
-        # read lines: STOP / KILL
         buf = b""
         try:
             self.conn.settimeout(0.5)
@@ -54,11 +86,16 @@ class Predator:
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
                     cmd = line.decode("utf-8", "replace").strip().upper()
+
+                    if cmd in ("EAT_OK", "EAT_FAIL"):
+                        self._eat_responses.put(cmd)
+                        continue
+
                     if cmd == "STOP":
                         self._stop.set()
                         return
+
                     if cmd == "KILL":
-                        # par sécurité: si env envoie KILL par erreur, on arrête aussi
                         self._killed.set()
                         self._stop.set()
                         return
@@ -72,6 +109,9 @@ class Predator:
             self._stop.set()
 
     def step(self):
+        # ✅ lire H/R/tick_ms depuis la SHM
+        self._refresh_params_from_shm()
+
         # 1) metabolism
         self.energy -= 1
         self.send("UPDATE_ENERGY_PREDATOR -1")
@@ -80,6 +120,8 @@ class Predator:
             self.send("DIE_PREDATOR")
             self.send("BYE")
             return False
+
+        prev_active = self.active
 
         # 2) state logic
         if self.energy < self.H:
@@ -94,11 +136,22 @@ class Predator:
         else:
             self.active = False
 
-        # 3) hunting
+        # notifier env sur changement ACTIVE/PASSIVE
+        if self.active != prev_active:
+            self.send("STATE_PREDATOR " + ("ACTIVE" if self.active else "PASSIVE"))
+
+        # 3) hunting (attendre EAT_OK)
         if self.active and random.random() < 0.5:
             self.send("EAT_PREY")
-            self.energy += 5
-            self.send("UPDATE_ENERGY_PREDATOR 5")
+
+            try:
+                resp = self._eat_responses.get(timeout=0.7)
+            except Exception:
+                resp = "EAT_FAIL"
+
+            if resp == "EAT_OK":
+                self.energy += 5
+                self.send("UPDATE_ENERGY_PREDATOR 5")
 
         return True
 
@@ -108,7 +161,7 @@ class Predator:
             while not self._stop.is_set():
                 if not self.step():
                     break
-                time.sleep(0.5)
+                time.sleep(self._tick_delay)
         finally:
             try:
                 self.conn.close()
