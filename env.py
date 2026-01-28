@@ -1,17 +1,17 @@
 # env.py
 import os
-import json
 import socket
 import threading
 import time
 import signal
 import sysv_ipc
-import multiprocessing as mp
-import random
+import subprocess
+import sys
+import json
+from pathlib import Path
 
 from ipc_sysv import (
     Whiteboard, wb_pack,
-    WHITEBOARD_SIZE,
     create_or_replace_shared_memory,
     create_or_replace_semaphore,
     create_or_replace_message_queue,
@@ -21,205 +21,181 @@ from ipc_sysv import (
 
 HOST = "127.0.0.1"
 PORT = 50000
-
-# ===================== STEP 3: load config.json (defaults) =====================
-def _find_config_path() -> str:
-    p1 = os.path.join(os.getcwd(), "config.json")
-    if os.path.exists(p1):
-        return p1
-    return os.path.join(os.path.dirname(__file__), "config.json")
+CONFIG_PATH = Path("config.json")
 
 
-def _load_defaults_from_config(path: str) -> dict:
-    defaults = {
-        "H": 5,
-        "R": 15,
-        "initial_grass": 100,
-        "tick_delay": 0.5,
-        "grass_growth_normal": 2,
-        "grass_growth_drought": -1,
-    }
+def load_config():
+    if CONFIG_PATH.exists():
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+CONFIG = load_config()
+DEFAULTS = CONFIG.get("defaults", {})
+
+# ---- Parameters (modifiable by display) ----
+H = int(DEFAULTS.get("H", 5))
+R = int(DEFAULTS.get("R", 15))
+tick_delay = float(DEFAULTS.get("tick_delay", 0.5))
+
+grass = int(DEFAULTS.get("initial_grass", 100))
+grass_growth_normal = int(DEFAULTS.get("grass_growth_normal", 2))
+grass_growth_drought = int(DEFAULTS.get("grass_growth_drought", -1))
+
+# ---- State / stats ----
+drought_flag = 0
+running = True
+tick = 0
+
+nb_predators = 0
+nb_preys = 0
+
+total_predator_energy = 0.0
+total_prey_energy = 0.0
+
+pred_births = 0
+prey_births = 0
+pred_deaths = 0
+prey_deaths = 0
+
+# ---- Track sockets for clean STOP ----
+_conns_lock = threading.Lock()
+_all_conns: set[socket.socket] = set()
+
+# ---- Track prey activity ----
+_prey_lock = threading.Lock()
+_prey_active: dict[socket.socket, bool] = {}
+
+# ---- Per-individual energy tracking (min/max real) ----
+_energy_lock = threading.Lock()
+_pred_energy: dict[socket.socket, float] = {}
+_prey_energy: dict[socket.socket, float] = {}
+
+
+def _script_path(name: str) -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(here, name)
+
+
+def spawn_predator(energy: float) -> None:
+    subprocess.Popen(
+        [sys.executable, _script_path("predator.py"), "--energy", str(energy)],
+        start_new_session=True
+    )
+
+
+def spawn_prey(energy: float) -> None:
+    subprocess.Popen(
+        [sys.executable, _script_path("prey.py"), "--energy", str(energy)],
+        start_new_session=True
+    )
+
+
+def register_conn(c: socket.socket):
+    with _conns_lock:
+        _all_conns.add(c)
+
+
+def unregister_conn(c: socket.socket):
+    with _conns_lock:
+        _all_conns.discard(c)
+    with _prey_lock:
+        _prey_active.pop(c, None)
+    with _energy_lock:
+        _pred_energy.pop(c, None)
+        _prey_energy.pop(c, None)
+
+
+def broadcast_stop():
+    with _conns_lock:
+        conns = list(_all_conns)
+
+    for c in conns:
+        try:
+            c.sendall(b"STOP\n")
+        except Exception:
+            pass
+        try:
+            c.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        # pas de close ici : c'est le thread client_loop qui close dans finally
+
+    with _conns_lock:
+        _all_conns.clear()
+    with _prey_lock:
+        _prey_active.clear()
+    with _energy_lock:
+        _pred_energy.clear()
+        _prey_energy.clear()
+
+
+
+def handle_sigusr1(signum, frame):
+    global drought_flag
+    drought_flag = 1 - drought_flag
+
+
+def send_line(c: socket.socket, s: str):
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        cfg = raw.get("defaults", {})
-        if not isinstance(cfg, dict):
-            cfg = {}
+        c.sendall((s + "\n").encode("utf-8"))
     except Exception:
-        cfg = {}
-
-    out = dict(defaults)
-    for k in out:
-        if k in cfg:
-            out[k] = cfg[k]
-
-    out["H"] = max(0, int(out["H"]))
-    out["R"] = max(out["H"], int(out["R"]))
-    out["initial_grass"] = max(0, int(out["initial_grass"]))
-    out["tick_delay"] = max(0.01, float(out["tick_delay"]))
-    out["grass_growth_normal"] = int(out["grass_growth_normal"])
-    out["grass_growth_drought"] = int(out["grass_growth_drought"])
-    return out
+        pass
 
 
-_CFG = _load_defaults_from_config(_find_config_path())
-# ==============================================================================
-
-# --- Parameters (modifiable by display) ---
-H_THRESHOLD = mp.Value('i', _CFG["H"])
-R_THRESHOLD = mp.Value('i', _CFG["R"])
-tick_delay = mp.Value('d', _CFG["tick_delay"])
-
-grass = mp.Value('i', _CFG["initial_grass"])
-grass_growth_normal = mp.Value('i', _CFG["grass_growth_normal"])
-grass_growth_drought = mp.Value('i', _CFG["grass_growth_drought"])
-
-# --- Populations / stats ---
-nb_predators = mp.Value('i', 0)
-nb_preys = mp.Value('i', 0)
-active_preys = mp.Value('i', 0)
-
-total_predator_energy = mp.Value('d', 0.0)
-total_prey_energy = mp.Value('d', 0.0)
-
-pred_births = mp.Value('i', 0)
-prey_births = mp.Value('i', 0)
-pred_deaths = mp.Value('i', 0)
-prey_deaths = mp.Value('i', 0)
-
-drought_flag = mp.Value('i', 0)
-running = mp.Value('i', 1)
-
-# SysV objects (created in env)
-shm = None
-sem = None
-mq_to_display = None
-mq_from_display = None
-
-_server_sock = None
-
-prey_sessions = {}
-prey_sessions_lock = threading.Lock()
-
-
-def handle_drought_signal(signum, frame):
-    with drought_flag.get_lock():
-        drought_flag.value = 1 - drought_flag.value
-
-
-def register_prey(pid: int, conn: socket.socket):
-    with prey_sessions_lock:
-        prey_sessions[pid] = {"conn": conn, "active": False, "killing": False}
-
-
-def unregister_prey(pid: int):
-    with prey_sessions_lock:
-        prey_sessions.pop(pid, None)
-
-
-def set_prey_active(pid: int, is_active: bool):
-    with prey_sessions_lock:
-        sess = prey_sessions.get(pid)
-        if sess is None:
-            return
-        sess["active"] = bool(is_active)
-        if not is_active:
-            sess["killing"] = False
-
-
-def pick_active_prey_to_kill():
-    with prey_sessions_lock:
-        candidates = [
-            (pid, sess["conn"])
-            for pid, sess in prey_sessions.items()
-            if sess.get("active") and not sess.get("killing")
-        ]
-        if not candidates:
-            return None, None
-
-        victim_pid, victim_conn = random.choice(candidates)
-        sess = prey_sessions.get(victim_pid)
-        if sess:
-            sess["killing"] = True
-            sess["active"] = False
-        return victim_pid, victim_conn
-
-
-def env_socket_server():
-    global _server_sock
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        _server_sock = s
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind((HOST, PORT))
-        s.listen()
-        s.settimeout(1.0)
-
-        while True:
-            with running.get_lock():
-                if running.value != 1:
-                    break
-            try:
-                conn, _ = s.accept()
-                t = threading.Thread(target=handle_client, args=(conn,), daemon=True)
-                t.start()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-
-
-def _safe_readline(f):
+def pick_active_prey_and_kill() -> bool:
     """
-    Python 3.12 + makefile + timeout => peut lever:
-      - socket.timeout
-      - OSError("cannot read from timed out object")
-      - ConnectionResetError
-    On normalise:
-      - return None : "pas de ligne (timeout), continue"
-      - return ""   : EOF
-      - return "..." : ligne ok
-      - raise : autre erreur -> stop
+    Source de vérité "deaths": uniquement DIE_PREY.
+    Ici: on envoie KILL, aucune stat n'est modifiée.
     """
-    try:
-        return f.readline()
-    except socket.timeout:
-        return None
-    except ConnectionResetError:
-        return ""
-    except OSError as e:
-        msg = str(e).lower()
-        if "timed out" in msg:
-            return None
-        return ""
+    with _prey_lock:
+        active_conns = [c for c, active in _prey_active.items() if active]
+
+    if not active_conns:
+        return False
+
+    victim = active_conns[0]
+    send_line(victim, "KILL")
+
+    with _prey_lock:
+        if victim in _prey_active:
+            _prey_active[victim] = False
+
+    return True
 
 
-def handle_client(conn: socket.socket):
+def _min_max_energy(d: dict[socket.socket, float]) -> tuple[float, float]:
+    if not d:
+        return 0.0, 0.0
+    vals = list(d.values())
+    return float(min(vals)), float(max(vals))
+
+
+def client_loop(conn: socket.socket):
+    global nb_predators, nb_preys
+    global total_predator_energy, total_prey_energy
+    global pred_births, prey_births, pred_deaths, prey_deaths
+    global grass
+
+    register_conn(conn)
     kind = None
-    pid = None
-    is_active_prey = False
 
-    # On garde le timeout: ça permet de vérifier running régulièrement
-    conn.settimeout(1.0)
+    try:
+        conn.settimeout(1.0)
 
-    with conn:
-        f = conn.makefile("r", encoding="utf-8", newline="\n")
+        # First line: TYPE ...
+        hello = b""
+        while b"\n" not in hello:
+            chunk = conn.recv(1024)
+            if not chunk:
+                return
+            hello += chunk
+        hello_line = hello.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
 
-        # ---- handshake robuste
-        hello = _safe_readline(f)
-        if hello is None:
-            return
-        if not hello:
-            return
-
-        parts = hello.strip().split()
+        parts = hello_line.split()
         if len(parts) >= 2 and parts[0] == "TYPE":
             kind = parts[1]
-
-        if "PID" in parts:
-            try:
-                pid = int(parts[parts.index("PID") + 1])
-            except Exception:
-                pid = None
 
         energy = None
         if "ENERGY" in parts:
@@ -228,290 +204,264 @@ def handle_client(conn: socket.socket):
             except Exception:
                 energy = None
 
-        # register (connexion = process réel)
+        # Register counts/initial energy ONLY HERE (avoid double counting)
         if kind == "predator":
-            with nb_predators.get_lock():
-                nb_predators.value += 1
-            if energy is not None:
-                with total_predator_energy.get_lock():
-                    total_predator_energy.value += energy
+            nb_predators += 1
+            e0 = float(energy) if energy is not None else 0.0
+            total_predator_energy += e0
+            with _energy_lock:
+                _pred_energy[conn] = e0
 
         elif kind == "prey":
-            with nb_preys.get_lock():
-                nb_preys.value += 1
-            if energy is not None:
-                with total_prey_energy.get_lock():
-                    total_prey_energy.value += energy
-            if pid is not None:
-                register_prey(pid, conn)
+            nb_preys += 1
+            e0 = float(energy) if energy is not None else 0.0
+            total_prey_energy += e0
+            with _energy_lock:
+                _prey_energy[conn] = e0
+            with _prey_lock:
+                _prey_active[conn] = False
 
-        # ---- loop robuste
-        while True:
-            with running.get_lock():
-                if running.value != 1:
-                    break
-
-            line = _safe_readline(f)
-            if line is None:
-                continue
-            if not line:
-                break
-
-            parts = line.strip().split()
-            if not parts:
-                continue
-
-            cmd = parts[0]
-
+        buf = b""
+        while running:
             try:
-                if cmd == "SET_ACTIVE_PREY":
-                    if kind == "prey":
-                        val = int(parts[1])
+                data = conn.recv(4096)
+                if not data:
+                    break
+                buf += data
+            except socket.timeout:
+                continue
 
-                        if val == 1 and not is_active_prey:
-                            is_active_prey = True
-                            with active_preys.get_lock():
-                                active_preys.value += 1
-                        elif val == 0 and is_active_prey:
-                            is_active_prey = False
-                            with active_preys.get_lock():
-                                if active_preys.value > 0:
-                                    active_preys.value -= 1
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                msg = line.decode("utf-8", "replace").strip()
+                if not msg:
+                    continue
 
-                        if pid is not None:
-                            set_prey_active(pid, val == 1)
+                p = msg.split()
+                cmd = p[0]
 
-                elif cmd == "EAT_PREY":
-                    victim_pid, victim_conn = pick_active_prey_to_kill()
+                if cmd == "SET_ACTIVE_PREY" and kind == "prey":
+                    v = 1 if (len(p) > 1 and p[1] == "1") else 0
+                    with _prey_lock:
+                        _prey_active[conn] = bool(v)
 
-                    ok = False
-                    if victim_conn is not None:
-                        try:
-                            victim_conn.sendall(b"KILL\n")
-                            ok = True
-                        except Exception:
-                            if victim_pid is not None:
-                                unregister_prey(victim_pid)
-                            ok = False
+                elif cmd == "EAT_PREY" and kind == "predator":
+                    ok = pick_active_prey_and_kill()
+                    send_line(conn, "EAT_OK" if ok else "EAT_FAIL")
 
-                    try:
-                        conn.sendall(b"EAT_OK\n" if ok else b"EAT_FAIL\n")
-                    except Exception:
-                        pass
-
-                elif cmd == "EAT_GRASS":
-                    eaten = False
-                    with grass.get_lock():
-                        if grass.value > 0:
-                            grass.value -= 1
-                            eaten = True
-                    try:
-                        conn.sendall(b"GRASS_OK\n" if eaten else b"GRASS_FAIL\n")
-                    except Exception:
-                        break
-
-                # births: STAT ONLY
-                elif cmd == "BORN_PREDATOR":
-                    with pred_births.get_lock():
-                        pred_births.value += 1
-
-                elif cmd == "BORN_PREY":
-                    with prey_births.get_lock():
-                        prey_births.value += 1
+                elif cmd == "EAT_GRASS" and kind == "prey":
+                    if grass > 0:
+                        grass -= 1
+                        send_line(conn, "GRASS_OK")
+                    else:
+                        send_line(conn, "GRASS_FAIL")
 
                 elif cmd == "UPDATE_ENERGY_PREDATOR":
-                    with total_predator_energy.get_lock():
-                        total_predator_energy.value += float(parts[1])
+                    if len(p) >= 2:
+                        try:
+                            delta = float(p[1])
+                            total_predator_energy += delta
+                            with _energy_lock:
+                                _pred_energy[conn] = _pred_energy.get(conn, 0.0) + delta
+                        except Exception:
+                            pass
 
                 elif cmd == "UPDATE_ENERGY_PREY":
-                    with total_prey_energy.get_lock():
-                        total_prey_energy.value += float(parts[1])
+                    if len(p) >= 2:
+                        try:
+                            delta = float(p[1])
+                            total_prey_energy += delta
+                            with _energy_lock:
+                                _prey_energy[conn] = _prey_energy.get(conn, 0.0) + delta
+                        except Exception:
+                            pass
 
+                # births counted here, counts/energy counted on TYPE
+                elif cmd == "BORN_PREDATOR":
+                    pred_births += 1
+                    e = 10.0
+                    if "ENERGY" in p:
+                        try:
+                            e = float(p[p.index("ENERGY") + 1])
+                        except Exception:
+                            pass
+                    spawn_predator(e)
+
+                elif cmd == "BORN_PREY":
+                    prey_births += 1
+                    e = 8.0
+                    if "ENERGY" in p:
+                        try:
+                            e = float(p[p.index("ENERGY") + 1])
+                        except Exception:
+                            pass
+                    spawn_prey(e)
+
+                # ---------------------------
+                # (1) ROBUSTESSE ENERGIE: source de vérité = dict env
+                # ---------------------------
                 elif cmd == "DIE_PREDATOR":
-                    last_e = float(parts[2]) if len(parts) >= 3 else 0.0
-                    with nb_predators.get_lock():
-                        if nb_predators.value > 0:
-                            nb_predators.value -= 1
-                    with total_predator_energy.get_lock():
-                        total_predator_energy.value -= last_e
-                    with pred_deaths.get_lock():
-                        pred_deaths.value += 1
+                    pred_deaths += 1
+                    if nb_predators > 0:
+                        nb_predators -= 1
+
+                    # on retire l'énergie connue par env (pas celle déclarée)
+                    with _energy_lock:
+                        e = _pred_energy.pop(conn, 0.0)
+                    total_predator_energy -= e
 
                 elif cmd == "DIE_PREY":
-                    last_e = float(parts[2]) if len(parts) >= 3 else 0.0
-                    with nb_preys.get_lock():
-                        if nb_preys.value > 0:
-                            nb_preys.value -= 1
-                    with total_prey_energy.get_lock():
-                        total_prey_energy.value -= last_e
-                    with prey_deaths.get_lock():
-                        prey_deaths.value += 1
+                    prey_deaths += 1
+                    if nb_preys > 0:
+                        nb_preys -= 1
 
-                    if kind == "prey" and is_active_prey:
-                        is_active_prey = False
-                        with active_preys.get_lock():
-                            if active_preys.value > 0:
-                                active_preys.value -= 1
+                    with _energy_lock:
+                        e = _prey_energy.pop(conn, 0.0)
+                    total_prey_energy -= e
 
-                    if kind == "prey" and pid is not None:
-                        unregister_prey(pid)
+                    with _prey_lock:
+                        _prey_active.pop(conn, None)
+                # ---------------------------
 
                 elif cmd == "BYE":
-                    break
+                    return
 
-            except (IndexError, ValueError):
+    finally:
+        unregister_conn(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def socket_server():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((HOST, PORT))
+        s.listen()
+        s.settimeout(1.0)
+
+        while running:
+            try:
+                conn, _ = s.accept()
+            except socket.timeout:
                 continue
-
-        # disconnect cleanup
-        if kind == "prey" and is_active_prey:
-            with active_preys.get_lock():
-                if active_preys.value > 0:
-                    active_preys.value -= 1
-        if kind == "prey" and pid is not None:
-            unregister_prey(pid)
+            t = threading.Thread(target=client_loop, args=(conn,), daemon=True)
+            t.start()
 
 
-def env_loop():
-    global shm, sem, mq_to_display, mq_from_display, _server_sock
+def main():
+    global running, tick, grass, H, R, tick_delay
+    global grass_growth_normal, grass_growth_drought
 
-    signal.signal(signal.SIGUSR1, handle_drought_signal)
+    signal.signal(signal.SIGUSR1, handle_sigusr1)
 
     shm = create_or_replace_shared_memory()
     sem = create_or_replace_semaphore()
-
     mq_to_display = create_or_replace_message_queue(MQ_ENV_TO_DISPLAY_KEY)
     mq_from_display = create_or_replace_message_queue(MQ_DISPLAY_TO_ENV_KEY)
 
-    pid = os.getpid()
-    tick = 0
-
-    t = threading.Thread(target=env_socket_server, daemon=True)
+    t = threading.Thread(target=socket_server, daemon=True)
     t.start()
 
     try:
-        while True:
-            with running.get_lock():
-                if running.value != 1:
-                    break
-
+        while running:
             tick += 1
 
-            with grass.get_lock(), drought_flag.get_lock():
-                growth = grass_growth_drought.value if drought_flag.value else grass_growth_normal.value
-                grass.value = max(0, grass.value + growth)
-
-            tick_ms = int(max(10, float(tick_delay.value) * 1000.0))
+            growth = grass_growth_drought if drought_flag else grass_growth_normal
+            grass = max(0, grass + growth)
 
             wb = Whiteboard(
-                H=H_THRESHOLD.value,
-                R=R_THRESHOLD.value,
-                nb_predators=nb_predators.value,
-                nb_preys=nb_preys.value,
-                grass=grass.value,
-                drought=drought_flag.value,
-                tick_ms=tick_ms,
+                H=H, R=R,
+                nb_predators=nb_predators,
+                nb_preys=nb_preys,
+                grass=grass,
+                drought=drought_flag,
+                tick_ms=int(tick_delay * 1000),
             )
-
             sem.acquire()
             try:
-                shm.write(wb_pack(wb), offset=0)
+                shm.write(wb_pack(wb), 0)
             finally:
                 sem.release()
 
-            with nb_predators.get_lock(), total_predator_energy.get_lock():
-                avg_pred = total_predator_energy.value / nb_predators.value if nb_predators.value > 0 else 0.0
-            with nb_preys.get_lock(), total_prey_energy.get_lock():
-                avg_prey = total_prey_energy.value / nb_preys.value if nb_preys.value > 0 else 0.0
+            avg_pred = (total_predator_energy / nb_predators) if nb_predators > 0 else 0.0
+            avg_prey = (total_prey_energy / nb_preys) if nb_preys > 0 else 0.0
+
+            with _energy_lock:
+                min_pred, max_pred = _min_max_energy(_pred_energy)
+                min_prey, max_prey = _min_max_energy(_prey_energy)
 
             state = {
-                "env_pid": pid,
+                "env_pid": os.getpid(),
                 "tick": tick,
-                "nb_predators": nb_predators.value,
-                "nb_preys": nb_preys.value,
-                "grass": grass.value,
-                "drought": bool(drought_flag.value),
-                "H": H_THRESHOLD.value,
-                "R": R_THRESHOLD.value,
-                "tick_delay": float(tick_delay.value),
-                "grass_growth_normal": int(grass_growth_normal.value),
-                "grass_growth_drought": int(grass_growth_drought.value),
+                "nb_predators": nb_predators,
+                "nb_preys": nb_preys,
+                "grass": grass,
+                "drought": bool(drought_flag),
+                "H": H,
+                "R": R,
+                "tick_delay": float(tick_delay),
+                "grass_growth_normal": int(grass_growth_normal),
+                "grass_growth_drought": int(grass_growth_drought),
                 "avg_pred_energy": float(avg_pred),
                 "avg_prey_energy": float(avg_prey),
-                "pred_births": int(pred_births.value),
-                "prey_births": int(prey_births.value),
-                "pred_deaths": int(pred_deaths.value),
-                "prey_deaths": int(prey_deaths.value),
+                "pred_births": int(pred_births),
+                "prey_births": int(prey_births),
+                "pred_deaths": int(pred_deaths),
+                "prey_deaths": int(prey_deaths),
+                "min_pred_energy": float(min_pred),
+                "max_pred_energy": float(max_pred),
+                "min_prey_energy": float(min_prey),
+                "max_prey_energy": float(max_prey),
             }
-            mq_send_json(mq_to_display, {"msg": "STATE", "data": state}, mtype=1)
+            mq_send_json(mq_to_display, {"msg": "STATE", "data": state})
 
             try:
-                cmd_obj, _ = mq_recv_json(mq_from_display, block=False)
-                cmd = cmd_obj.get("cmd")
+                obj, _ = mq_recv_json(mq_from_display, block=False)
+                cmd = obj.get("cmd")
             except sysv_ipc.BusyError:
                 cmd = None
             except Exception:
                 cmd = None
 
             if cmd == "STOP":
-                with running.get_lock():
-                    running.value = 0
+                broadcast_stop()
+                running = False
 
             elif cmd == "INC_H":
-                with H_THRESHOLD.get_lock():
-                    H_THRESHOLD.value += 1
+                H += 1
             elif cmd == "DEC_H":
-                with H_THRESHOLD.get_lock():
-                    H_THRESHOLD.value = max(0, H_THRESHOLD.value - 1)
-
+                H = max(0, H - 1)
             elif cmd == "INC_R":
-                with R_THRESHOLD.get_lock():
-                    R_THRESHOLD.value += 1
+                R += 1
             elif cmd == "DEC_R":
-                with R_THRESHOLD.get_lock():
-                    R_THRESHOLD.value = max(H_THRESHOLD.value, R_THRESHOLD.value - 1)
-
-            # Step4: no-op
-            elif cmd == "ADD_PREDATOR":
-                pass
-            elif cmd == "ADD_PREY":
-                pass
+                R = max(H, R - 1)
 
             elif cmd == "FASTER":
-                with tick_delay.get_lock():
-                    tick_delay.value = max(0.1, tick_delay.value * 0.8)
+                tick_delay = max(0.1, tick_delay * 0.8)
             elif cmd == "SLOWER":
-                with tick_delay.get_lock():
-                    tick_delay.value = tick_delay.value * 1.25
+                tick_delay = tick_delay * 1.25
 
             elif cmd == "INC_GRASS_NORMAL":
-                with grass_growth_normal.get_lock():
-                    grass_growth_normal.value += 1
+                grass_growth_normal += 1
             elif cmd == "DEC_GRASS_NORMAL":
-                with grass_growth_normal.get_lock():
-                    grass_growth_normal.value -= 1
-
+                grass_growth_normal -= 1
             elif cmd == "INC_GRASS_DROUGHT":
-                with grass_growth_drought.get_lock():
-                    grass_growth_drought.value += 1
+                grass_growth_drought += 1
             elif cmd == "DEC_GRASS_DROUGHT":
-                with grass_growth_drought.get_lock():
-                    grass_growth_drought.value -= 1
+                grass_growth_drought -= 1
 
-            time.sleep(float(tick_delay.value))
+            time.sleep(tick_delay)
+
+        mq_send_json(mq_to_display, {"msg": "END"})
 
     finally:
         try:
-            if _server_sock is not None:
-                _server_sock.close()
+            broadcast_stop()
         except Exception:
             pass
-
-        try:
-            mq_send_json(mq_to_display, {"msg": "END"}, mtype=1)
-        except Exception:
-            pass
-
-        for obj in (shm, sem, mq_to_display, mq_from_display):
+        for obj in (mq_to_display, mq_from_display, sem, shm):
             try:
                 obj.remove()
             except Exception:
@@ -519,4 +469,4 @@ def env_loop():
 
 
 if __name__ == "__main__":
-    env_loop()
+    main()

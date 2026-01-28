@@ -259,7 +259,16 @@ def main():
                     print_row(f"Growth -> Normal: {data['grass_growth_normal']:<2} | Drought: {data['grass_growth_drought']:<2}")
                     print_sep()
 
+                    # Averages (existing)
                     print_row(f"Avg Energy   : 🦁 {data['avg_pred_energy']:<5.1f} | 🦓 {data['avg_prey_energy']:<5.1f}")
+
+                    # NEW: Min/Max energy (if provided by env)
+                    min_pred = data.get("min_pred_energy", 0.0)
+                    max_pred = data.get("max_pred_energy", 0.0)
+                    min_prey = data.get("min_prey_energy", 0.0)
+                    max_prey = data.get("max_prey_energy", 0.0)
+                    print_row(f"Min/Max Ener.: 🦁 {min_pred:>5.1f}/{max_pred:<5.1f} | 🦓 {min_prey:>5.1f}/{max_prey:<5.1f}")
+
                     print_row(f"Births/Deaths: 🦁 {data['pred_births']}/{data['pred_deaths']}   | 🦓 {data['prey_births']}/{data['prey_deaths']}")
                     print_sep()
 

@@ -1,13 +1,10 @@
 # predator.py
-import os
 import socket
 import time
 import random
 import threading
-import queue
-import subprocess
-import sys
-from pathlib import Path
+import argparse
+from queue import Queue, Empty
 
 from ipc_sysv import open_shared_memory, open_semaphore, wb_unpack, WHITEBOARD_SIZE
 
@@ -18,137 +15,134 @@ PORT = 50000
 class Predator:
     def __init__(self, energy=10.0):
         self.energy = float(energy)
+        self.active = False
+        self.conn: socket.socket | None = None
 
-        self.conn = None
-        self.f = None
-        self.ack_q = queue.Queue()
-
-        self.shm = None
-        self.sem = None
-
+        # Thresholds come from env whiteboard
         self.H = 5
         self.R = 15
-        self.last_tick_s = 0.5
+        self.tick_delay = 0.5  # seconds (from wb.tick_ms)
 
-        self.hunt_gain = 4.0
-        self.metabolism = 1.0
-        self.repro_prob = 0.2
+        self._stop = threading.Event()
+        self._listener_thread: threading.Thread | None = None
+        self._eat_results: "Queue[bool]" = Queue()
 
-    def connect_whiteboard(self):
+        # SysV whiteboard access (wait indefinitely until env creates them)
         self.shm = open_shared_memory(retries=None, delay=0.05)
         self.sem = open_semaphore(retries=None, delay=0.05)
 
-    def read_whiteboard(self):
+    def _refresh_from_whiteboard(self):
         self.sem.acquire()
         try:
-            raw = self.shm.read(WHITEBOARD_SIZE, offset=0)
+            data = self.shm.read(WHITEBOARD_SIZE, 0)
         finally:
             self.sem.release()
-        return wb_unpack(raw)
+
+        wb = wb_unpack(data)
+        self.H = int(wb.H)
+        self.R = int(wb.R)
+        self.tick_delay = max(0.05, int(wb.tick_ms) / 1000.0)
 
     def connect_env(self):
         self.conn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.conn.connect((HOST, PORT))
         self.conn.settimeout(1.0)
-        self.f = self.conn.makefile("r", encoding="utf-8", newline="\n")
-        self.send(f"TYPE predator PID {os.getpid()} ENERGY {self.energy}")
+
+        msg = f"TYPE predator ENERGY {self.energy}\n"
+        self.conn.sendall(msg.encode())
+
+        self._listener_thread = threading.Thread(target=self._listen_env, daemon=True)
+        self._listener_thread.start()
+
+    def _listen_env(self):
+        assert self.conn is not None
+        buf = b""
+        try:
+            while not self._stop.is_set():
+                try:
+                    chunk = self.conn.recv(4096)
+                    if not chunk:
+                        self._stop.set()
+                        break
+                    buf += chunk
+                except socket.timeout:
+                    continue
+
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    msg = line.decode(errors="replace").strip()
+                    if not msg:
+                        continue
+
+                    if msg == "STOP":
+                        self._stop.set()
+                        return
+                    if msg == "EAT_OK":
+                        self._eat_results.put(True)
+                    elif msg == "EAT_FAIL":
+                        self._eat_results.put(False)
+        except Exception:
+            self._stop.set()
 
     def send(self, msg: str):
-        self.conn.sendall((msg + "\n").encode("utf-8"))
-
-    def listen_env(self):
-        while True:
-            try:
-                line = self.f.readline()
-            except (ConnectionResetError, BrokenPipeError, socket.timeout):
-                continue
-            except OSError as e:
-                if "timed out" in str(e).lower():
-                    continue
-                break
-            except Exception:
-                break
-
-            if not line:
-                break
-
-            self.ack_q.put(line.strip())
-
-    def wait_ack(self, timeout=0.3):
+        if not self.conn:
+            return
         try:
-            return self.ack_q.get(timeout=timeout)
-        except queue.Empty:
-            return None
-
-    def spawn_child(self, child_energy: float):
-        predator_path = str(Path(__file__).resolve())
-        subprocess.Popen([sys.executable, predator_path, str(child_energy)])
-
-    def die_clean(self):
-        try:
-            self.send(f"DIE_PREDATOR ENERGY {self.energy}")
-        except Exception:
-            pass
-        try:
-            self.send("BYE")
-        except Exception:
-            pass
-        return False
+            self.conn.sendall((msg + "\n").encode())
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self._stop.set()
 
     def step(self):
-        wb = self.read_whiteboard()
-        self.H = wb.H
-        self.R = wb.R
-        self.last_tick_s = max(0.01, float(wb.tick_ms) / 1000.0)
+        # Sync thresholds + tick speed with env
+        self._refresh_from_whiteboard()
 
-        before = self.energy
-        after = before - self.metabolism
-        if after <= 0.0:
-            delta = -before
-            self.energy = 0.0
-            if delta != 0.0:
-                self.send(f"UPDATE_ENERGY_PREDATOR {delta}")
-            return self.die_clean()
-        else:
-            self.energy = after
-            self.send(f"UPDATE_ENERGY_PREDATOR -{self.metabolism}")
+        # 1) Metabolism
+        self.energy -= 1
+        self.send("UPDATE_ENERGY_PREDATOR -1")
 
-        if self.energy > self.R and random.random() < self.repro_prob:
-            child_e = self.energy / 2.0
-            self.energy *= 0.5
+        if self.energy < 0:
+            self.send(f"DIE_PREDATOR ENERGY {self.energy}")
+            self.send("BYE")
+            return False
 
-            self.spawn_child(child_e)
-            self.send(f"BORN_PREDATOR ENERGY {child_e}")
-            self.send(f"UPDATE_ENERGY_PREDATOR -{child_e}")
-            return True
-
+        # 2) State
         if self.energy < self.H:
+            self.active = True
+        elif self.energy > self.R:
+            if random.random() < 0.2:
+                child_energy = self.energy / 2
+                self.energy /= 2
+                self.send(f"BORN_PREDATOR ENERGY {child_energy}")
+                self.send(f"UPDATE_ENERGY_PREDATOR -{child_energy}")
+            self.active = False
+        else:
+            self.active = False
+
+        # 3) Hunt if active: gain only if EAT_OK
+        if self.active:
             self.send("EAT_PREY")
-            ack = self.wait_ack(timeout=min(0.3, self.last_tick_s))
-            if ack == "EAT_OK":
-                self.energy += self.hunt_gain
-                self.send(f"UPDATE_ENERGY_PREDATOR {self.hunt_gain}")
+            try:
+                ok = self._eat_results.get(timeout=0.25)
+            except Empty:
+                ok = False
+
+            if ok:
+                self.energy += 4
+                self.send("UPDATE_ENERGY_PREDATOR 4")
 
         return True
 
     def run(self):
-        self.connect_whiteboard()
         self.connect_env()
-
-        t = threading.Thread(target=self.listen_env, daemon=True)
-        t.start()
-
         try:
-            while self.step():
-                time.sleep(self.last_tick_s)
-        except (BrokenPipeError, ConnectionResetError, KeyboardInterrupt):
+            while not self._stop.is_set():
+                alive = self.step()
+                if not alive:
+                    break
+                time.sleep(self.tick_delay)
+        except KeyboardInterrupt:
             pass
         finally:
-            try:
-                if self.f:
-                    self.f.close()
-            except Exception:
-                pass
             try:
                 if self.conn:
                     self.conn.close()
@@ -156,11 +150,13 @@ class Predator:
                 pass
 
 
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--energy", type=float, default=10.0)
+    args = parser.parse_args()
+
+    Predator(energy=args.energy).run()
+
+
 if __name__ == "__main__":
-    e = 10.0
-    if len(sys.argv) >= 2:
-        try:
-            e = float(sys.argv[1])
-        except Exception:
-            e = 10.0
-    Predator(energy=e).run()
+    main()
