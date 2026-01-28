@@ -7,11 +7,12 @@
 
   "defaults": {
     "scenario": "balance",
-    "H": 8,
-    "R": 14,
-    "initial_grass": 20,
-    "tick_delay": 1.5,
-    "grass_growth_normal": 1,
-    "grass_growth_drought": -2
+    "H": 10,
+    "R": 15,
+    "initial_grass": 50,
+    "tick_delay": 0.5,
+    "grass_growth_normal": 5,
+    "grass_growth_drought": -1
   }
 }
+
