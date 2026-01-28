@@ -1,4 +1,4 @@
-# env.py  (extrait complet, tu peux remplacer ton fichier par celui-ci si tu veux)
+# env.py
 import os
 import json
 import socket
@@ -22,7 +22,7 @@ from ipc_sysv import (
 HOST = "127.0.0.1"
 PORT = 50000
 
-# ===================== config.json (defaults) =====================
+# ===================== STEP 3: load config.json (defaults) =====================
 def _find_config_path() -> str:
     p1 = os.path.join(os.getcwd(), "config.json")
     if os.path.exists(p1):
@@ -63,8 +63,9 @@ def _load_defaults_from_config(path: str) -> dict:
 
 
 _CFG = _load_defaults_from_config(_find_config_path())
-# =================================================================
+# ==============================================================================
 
+# --- Parameters (modifiable by display) ---
 H_THRESHOLD = mp.Value('i', _CFG["H"])
 R_THRESHOLD = mp.Value('i', _CFG["R"])
 tick_delay = mp.Value('d', _CFG["tick_delay"])
@@ -73,6 +74,7 @@ grass = mp.Value('i', _CFG["initial_grass"])
 grass_growth_normal = mp.Value('i', _CFG["grass_growth_normal"])
 grass_growth_drought = mp.Value('i', _CFG["grass_growth_drought"])
 
+# --- Populations / stats ---
 nb_predators = mp.Value('i', 0)
 nb_preys = mp.Value('i', 0)
 active_preys = mp.Value('i', 0)
@@ -88,16 +90,16 @@ prey_deaths = mp.Value('i', 0)
 drought_flag = mp.Value('i', 0)
 running = mp.Value('i', 1)
 
+# SysV objects (created in env)
 shm = None
 sem = None
 mq_to_display = None
 mq_from_display = None
 
+_server_sock = None
+
 prey_sessions = {}
 prey_sessions_lock = threading.Lock()
-
-# ✅ Step5 : garder une ref au serveur pour le fermer
-_server_sock = None
 
 
 def handle_drought_signal(signum, frame):
@@ -118,7 +120,7 @@ def unregister_prey(pid: int):
 def set_prey_active(pid: int, is_active: bool):
     with prey_sessions_lock:
         sess = prey_sessions.get(pid)
-        if not sess:
+        if sess is None:
             return
         sess["active"] = bool(is_active)
         if not is_active:
@@ -163,8 +165,32 @@ def env_socket_server():
             except socket.timeout:
                 continue
             except OSError:
-                # socket fermé pendant shutdown
                 break
+
+
+def _safe_readline(f):
+    """
+    Python 3.12 + makefile + timeout => peut lever:
+      - socket.timeout
+      - OSError("cannot read from timed out object")
+      - ConnectionResetError
+    On normalise:
+      - return None : "pas de ligne (timeout), continue"
+      - return ""   : EOF
+      - return "..." : ligne ok
+      - raise : autre erreur -> stop
+    """
+    try:
+        return f.readline()
+    except socket.timeout:
+        return None
+    except ConnectionResetError:
+        return ""
+    except OSError as e:
+        msg = str(e).lower()
+        if "timed out" in msg:
+            return None
+        return ""
 
 
 def handle_client(conn: socket.socket):
@@ -172,16 +198,15 @@ def handle_client(conn: socket.socket):
     pid = None
     is_active_prey = False
 
-    # ✅ Step5: timeout pour que readline ne bloque pas à vie
+    # On garde le timeout: ça permet de vérifier running régulièrement
     conn.settimeout(1.0)
 
     with conn:
         f = conn.makefile("r", encoding="utf-8", newline="\n")
 
-        # handshake (avec timeout)
-        try:
-            hello = f.readline()
-        except socket.timeout:
+        # ---- handshake robuste
+        hello = _safe_readline(f)
+        if hello is None:
             return
         if not hello:
             return
@@ -203,6 +228,7 @@ def handle_client(conn: socket.socket):
             except Exception:
                 energy = None
 
+        # register (connexion = process réel)
         if kind == "predator":
             with nb_predators.get_lock():
                 nb_predators.value += 1
@@ -219,16 +245,15 @@ def handle_client(conn: socket.socket):
             if pid is not None:
                 register_prey(pid, conn)
 
+        # ---- loop robuste
         while True:
             with running.get_lock():
                 if running.value != 1:
                     break
 
-            try:
-                line = f.readline()
-            except socket.timeout:
+            line = _safe_readline(f)
+            if line is None:
                 continue
-
             if not line:
                 break
 
@@ -285,21 +310,12 @@ def handle_client(conn: socket.socket):
                     except Exception:
                         break
 
+                # births: STAT ONLY
                 elif cmd == "BORN_PREDATOR":
-                    child_e = float(parts[2]) if len(parts) >= 3 else 10.0
-                    with nb_predators.get_lock():
-                        nb_predators.value += 1
-                    with total_predator_energy.get_lock():
-                        total_predator_energy.value += child_e
                     with pred_births.get_lock():
                         pred_births.value += 1
 
                 elif cmd == "BORN_PREY":
-                    child_e = float(parts[2]) if len(parts) >= 3 else 8.0
-                    with nb_preys.get_lock():
-                        nb_preys.value += 1
-                    with total_prey_energy.get_lock():
-                        total_prey_energy.value += child_e
                     with prey_births.get_lock():
                         prey_births.value += 1
 
@@ -346,6 +362,7 @@ def handle_client(conn: socket.socket):
             except (IndexError, ValueError):
                 continue
 
+        # disconnect cleanup
         if kind == "prey" and is_active_prey:
             with active_preys.get_lock():
                 if active_preys.value > 0:
@@ -361,6 +378,7 @@ def env_loop():
 
     shm = create_or_replace_shared_memory()
     sem = create_or_replace_semaphore()
+
     mq_to_display = create_or_replace_message_queue(MQ_ENV_TO_DISPLAY_KEY)
     mq_from_display = create_or_replace_message_queue(MQ_DISPLAY_TO_ENV_KEY)
 
@@ -426,7 +444,6 @@ def env_loop():
             }
             mq_send_json(mq_to_display, {"msg": "STATE", "data": state}, mtype=1)
 
-            # cmds display
             try:
                 cmd_obj, _ = mq_recv_json(mq_from_display, block=False)
                 cmd = cmd_obj.get("cmd")
@@ -453,7 +470,7 @@ def env_loop():
                 with R_THRESHOLD.get_lock():
                     R_THRESHOLD.value = max(H_THRESHOLD.value, R_THRESHOLD.value - 1)
 
-            # Step4: no-op (évite animaux fantômes)
+            # Step4: no-op
             elif cmd == "ADD_PREDATOR":
                 pass
             elif cmd == "ADD_PREY":
@@ -483,7 +500,6 @@ def env_loop():
             time.sleep(float(tick_delay.value))
 
     finally:
-        # ✅ Step5 : fermer le serveur pour débloquer accept()
         try:
             if _server_sock is not None:
                 _server_sock.close()
