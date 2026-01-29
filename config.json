@@ -1,18 +1,176 @@
 {
   "scenarios": {
-    "easy":    { "predators": 5, "preys": 15 },
-    "balance": { "predators": 5, "preys": 20 },
-    "hard":    { "predators": 10, "preys": 40 } 
+    "discovery": {
+      "description": "Learn the basics - slow-paced with clear patterns",
+      "predators": 2,
+      "preys": 12,
+      "grass_growth_normal": 7,
+      "tick_delay": 1.0,
+      "comment": "Tutorial mode: observe individual behavior and basic mechanics"
+    },
+
+    "equilibrium": {
+      "description": "Natural balance - predator-prey cycles emerge",
+      "predators": 5,
+      "preys": 20,
+      "grass_growth_normal": 4,
+      "tick_delay": 0.5,
+      "comment": "Realistic ecosystem showing population oscillations"
+    },
+
+    "abundance": {
+      "description": "Resource-rich world - population explosion",
+      "predators": 3,
+      "preys": 25,
+      "grass_growth_normal": 10,
+      "tick_delay": 0.4,
+      "comment": "Test high birth rates and resource management"
+    },
+
+    "survival": {
+      "description": "Harsh conditions - fierce competition",
+      "predators": 10,
+      "preys": 18,
+      "grass_growth_normal": 2,
+      "tick_delay": 0.6,
+      "comment": "Scarcity scenario: test starvation and hunting pressure"
+    },
+
+    "chaos": {
+      "description": "Extreme stress test - push the system to its limits",
+      "predators": 20,
+      "preys": 50,
+      "grass_growth_normal": 3,
+      "tick_delay": 0.2,
+      "comment": "Performance test with high populations and fast pace"
+    }
   },
 
   "defaults": {
-    "scenario": "balance",
+    "scenario": "equilibrium",
     "H": 10,
     "R": 15,
     "initial_grass": 50,
     "tick_delay": 0.5,
     "grass_growth_normal": 5,
     "grass_growth_drought": -1
+  },
+
+  "test_strategy": {
+    "discovery": {
+      "objective": "Learn and observe",
+      "what_to_test": [
+        "Individual behavior (active/passive states)",
+        "Energy consumption and metabolism",
+        "Basic reproduction mechanics",
+        "Hunting mechanism (predator eats prey)",
+        "Grass consumption by preys"
+      ],
+      "expected_outcome": "Preys dominate, populations grow slowly, easy to follow",
+      "key_observations": [
+        "Watch individual energy levels",
+        "Count births vs deaths manually",
+        "Observe state changes (active → passive)"
+      ]
+    },
+
+    "equilibrium": {
+      "objective": "Validate ecosystem balance",
+      "what_to_test": [
+        "Predator-prey population cycles",
+        "Long-term stability (run 50+ ticks)",
+        "Natural oscillations without extinction",
+        "Parameter tuning (H, R adjustments)",
+        "Drought impact on balance"
+      ],
+      "expected_outcome": "Populations oscillate in predictable cycles, no extinction",
+      "key_observations": [
+        "Graph mental model: prey peak → predator peak → prey crash → cycle",
+        "Test drought (press 'd'): populations should stabilize lower",
+        "Adjust H/R: observe faster/slower reproduction"
+      ]
+    },
+
+    "abundance": {
+      "objective": "Test resource saturation",
+      "what_to_test": [
+        "Rapid population growth",
+        "Grass depletion under heavy grazing",
+        "Birth rate explosion",
+        "System behavior with many individuals",
+        "Recovery after adding grass growth"
+      ],
+      "expected_outcome": "Initial boom, then potential crash if grass depletes",
+      "key_observations": [
+        "Grass should drop to 0 if preys reproduce too fast",
+        "Predators struggle to control prey population",
+        "Test: add more preys ('o') to accelerate crash"
+      ]
+    },
+
+    "survival": {
+      "objective": "Validate scarcity mechanics",
+      "what_to_test": [
+        "Starvation deaths (energy < 0)",
+        "Competition for limited grass",
+        "Predator hunting efficiency under pressure",
+        "Population decline and recovery",
+        "Extinction scenarios"
+      ],
+      "expected_outcome": "High mortality, populations may crash to extinction",
+      "key_observations": [
+        "Deaths should exceed births",
+        "Grass remains low (< 10)",
+        "Test: manually add preys ('o') to prevent total extinction",
+        "Verify death counting is accurate (not doubled)"
+      ]
+    },
+
+    "chaos": {
+      "objective": "Stress test and performance validation",
+      "what_to_test": [
+        "System performance with 50+ individuals",
+        "Thread safety and race conditions",
+        "Socket handling under load",
+        "Clean shutdown with many processes",
+        "UI responsiveness at high speed"
+      ],
+      "expected_outcome": "Fast-paced, unpredictable, potential mass extinction",
+      "key_observations": [
+        "No crashes or deadlocks",
+        "Stats update smoothly",
+        "Clean termination (no zombies: ps aux | grep python)",
+        "Memory usage stable (no leaks)"
+      ]
+    }
+  },
+
+  "recommended_test_sequence": {
+    "first_run": "discovery",
+    "reason_first": "Understand basics before complexity",
+
+    "second_run": "equilibrium",
+    "reason_second": "Validate core ecosystem mechanics",
+
+    "third_run": "abundance",
+    "reason_third": "Test edge case: resource saturation",
+
+    "fourth_run": "survival",
+    "reason_fourth": "Test opposite edge: scarcity and extinction",
+
+    "fifth_run": "chaos",
+    "reason_fifth": "Final stress test for robustness",
+
+    "demo_sequence": "discovery → equilibrium → survival",
+    "reason_demo": "Clear progression showing different behaviors"
+  },
+
+  "comments": {
+    "H": "Hunger threshold - active when energy < H",
+    "R": "Reproduction threshold - can reproduce when energy > R",
+    "initial_grass": "Starting grass amount",
+    "tick_delay": "Seconds between ticks (lower = faster)",
+    "grass_growth_normal": "Grass added per tick (normal climate)",
+    "grass_growth_drought": "Grass change per tick (drought, usually negative)"
   }
 }
-

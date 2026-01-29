@@ -1,4 +1,4 @@
-# prey.py
+# prey.py (fixed version - corrected death reporting)
 import os, socket, time, random, threading, argparse, queue
 from ipc_sysv import open_shared_memory, open_semaphore, wb_unpack
 
@@ -76,12 +76,13 @@ class Prey:
                         continue
 
                     if cmd == "STOP":
-                        self.send("BYE")          # ✅ arrêt propre
+                        self.send("BYE")
                         self._stop.set()
                         return
 
+                    # FIXED: When killed by predator, env will count the death
+                    # We just need to exit cleanly without reporting DIE_PREY
                     if cmd == "KILL":
-                        self.send("BYE")          # ✅ arrêt propre immédiat
                         self._killed.set()
                         self._stop.set()
                         return
@@ -91,18 +92,17 @@ class Prey:
     def step(self) -> bool:
         self._refresh_params()
 
+        # FIXED: If killed by predator, env already counted the death
+        # Just exit without sending DIE_PREY
         if self._killed.is_set():
-            # si env nous a tué, on termine vite (env pourra déjà compter la mort)
-            self.send("DIE_PREY")
-            self.send("BYE")
             return False
 
         # metabolism
         self.energy -= 1
         self.send("UPDATE_ENERGY_PREY -1")
         if self.energy < 0:
+            # Natural death - report it
             self.send("DIE_PREY")
-            self.send("BYE")
             return False
 
         prev = self.active

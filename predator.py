@@ -1,4 +1,4 @@
-# predator.py
+# predator.py (fixed version - simplified death handling)
 import os, socket, time, random, threading, argparse, queue
 from ipc_sysv import open_shared_memory, open_semaphore, wb_unpack
 
@@ -75,12 +75,12 @@ class Predator:
                         continue
 
                     if cmd == "STOP":
-                        self.send("BYE")          # ✅ arrêt propre
+                        self.send("BYE")
                         self._stop.set()
                         return
 
+                    # Predators shouldn't receive KILL, but handle it just in case
                     if cmd == "KILL":
-                        self.send("BYE")          # ✅ au cas où
                         self._stop.set()
                         return
         except Exception:
@@ -93,8 +93,8 @@ class Predator:
         self.energy -= 1
         self.send("UPDATE_ENERGY_PREDATOR -1")
         if self.energy < 0:
+            # Natural death - report it
             self.send("DIE_PREDATOR")
-            self.send("BYE")
             return False
 
         prev = self.active

@@ -1,4 +1,4 @@
-# display2.py (compact + spawn détaché)
+# display.py (optimized for 5 essential scenarios)
 import os, sys, time, json, random, signal, threading, subprocess
 from pathlib import Path
 from ipc_sysv import (
@@ -16,7 +16,7 @@ def load_config():
 
 CONFIG = load_config()
 SCENARIOS = CONFIG.get("scenarios", {})
-DEFAULT_SCENARIO = CONFIG.get("defaults", {}).get("scenario", "balance")
+DEFAULT_SCENARIO = CONFIG.get("defaults", {}).get("scenario", "equilibrium")
 
 def here(name: str) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
@@ -24,22 +24,79 @@ def here(name: str) -> str:
 def clear_screen():
     os.system("cls" if os.name == "nt" else "clear")
 
+def print_scenario_menu():
+    """Display scenario selection menu"""
+    clear_screen()
+    print("=" * 75)
+    print(" " * 22 + "🌍 THE CIRCLE OF LIFE 🌍")
+    print("=" * 75)
+    print()
+    print("📋 SELECT YOUR SCENARIO")
+    print("-" * 75)
+    
+    # Display each scenario with details
+    for i, (name, scenario) in enumerate(SCENARIOS.items(), 1):
+        desc = scenario.get("description", "No description")
+        pred = scenario.get("predators", "?")
+        prey = scenario.get("preys", "?")
+        comment = scenario.get("comment", "")
+        
+        print(f"\n{i}. {name.upper()}")
+        print(f"   📝 {desc}")
+        print(f"   🦊 {pred:2} predators | 🦌 {prey:2} preys")
+        if comment:
+            print(f"   💡 {comment}")
+    
+    print()
+    print("-" * 75)
+    print(f"💡 Press Enter to use default: {DEFAULT_SCENARIO}")
+    print(f"💡 Type scenario name or number (1-{len(SCENARIOS)})")
+    print("-" * 75)
+    print()
+
 def choose_initial_counts():
-    keys = list(SCENARIOS.keys())
-    print("Available scenarios:", ", ".join(keys + ["random"]))
+    """Interactive scenario selection"""
+    print_scenario_menu()
+    
+    scenario_list = list(SCENARIOS.keys())
+    
     while True:
         try:
-            s = input(f"Scenario [{DEFAULT_SCENARIO}/random]: ").strip()
-        except Exception:
+            s = input(f"🎮 Choose scenario [{DEFAULT_SCENARIO}]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\n👋 Goodbye!")
             raise SystemExit(0)
-
-        if not s: s = DEFAULT_SCENARIO
-        if s == "random":
-            return random.randint(1, 8), random.randint(5, 20)
+        
+        # Empty input = default
+        if not s:
+            s = DEFAULT_SCENARIO
+        
+        # Number input (1-5)
+        if s.isdigit():
+            idx = int(s) - 1
+            if 0 <= idx < len(scenario_list):
+                s = scenario_list[idx]
+            else:
+                print(f"❌ Invalid number. Choose 1-{len(scenario_list)}")
+                continue
+        
+        # Valid scenario name
         if s in SCENARIOS:
             cfg = SCENARIOS[s]
-            return int(cfg.get("predators", 5)), int(cfg.get("preys", 20))
-        print(f"Unknown scenario. Choose: {keys}")
+            pred = int(cfg.get("predators", 5))
+            prey = int(cfg.get("preys", 20))
+            
+            desc = cfg.get("description", "")
+            print(f"\n✅ Selected: {s.upper()}")
+            print(f"   {desc}")
+            print(f"   🦊 {pred} predators | 🦌 {prey} preys")
+            print()
+            
+            return pred, prey
+        
+        # Unknown
+        print(f"\n❌ Unknown scenario: '{s}'")
+        print()
 
 def spawn_detached(argv: list[str]) -> None:
     helper = here("spawn_detached.py")
@@ -48,14 +105,16 @@ def spawn_detached(argv: list[str]) -> None:
                    check=False)
 
 def spawn_kind(kind: str):
-    # adapte si tu utilises predator.py/prey.py
     script = "predator.py" if kind == "predator" else "prey.py"
     spawn_detached([sys.executable, here(script)])
 
 def start_individuals():
     nb_pred, nb_prey = choose_initial_counts()
+    print(f"🚀 Spawning {nb_pred} predators and {nb_prey} preys...")
     for _ in range(nb_pred): spawn_kind("predator")
     for _ in range(nb_prey): spawn_kind("prey")
+    print("✅ All individuals spawned!")
+    time.sleep(1)
 
 def stop_everything(stop_event, mq_from_display):
     try: mq_send_json(mq_from_display, {"cmd": "STOP"})
@@ -63,7 +122,6 @@ def stop_everything(stop_event, mq_from_display):
     stop_event.set()
 
 def input_loop(stop_event, mq_from_display, get_env_pid):
-    # mapping compact
     mq_map = {
         "h": "INC_H", "j": "DEC_H", "r": "INC_R", "f": "DEC_R",
         "+": "FASTER", "-": "SLOWER",
@@ -105,10 +163,9 @@ def render(data: dict):
     INNER = BOX_W - 4
 
     def vislen(t: str) -> int:
-        # emojis pris en compte grossièrement (comme ta version)
         L = 0
         for ch in t:
-            if ch in ["🦁", "🦓", "🌱", "☀️", "🌧️"]:
+            if ch in ["🦊", "🦌", "🌱", "☀️", "🌧️"]:
                 L += 2
             elif ch == "\ufe0f":
                 pass
@@ -140,14 +197,14 @@ def render(data: dict):
     prey_act = int(data.get("nb_preys_active", 0))
 
     p_bar = "█" * min(15, pred)
-    pr_bar = "▒" * min(15, prey)
+    pr_bar = "░" * min(15, prey)
     g_bar = "░" * min(15, grass // 5)
 
     top("THE CIRCLE OF LIFE")
     row(f"TICK: {data.get('tick', 0):<6} | DELAY: {data.get('tick_delay', 0.0):.2f}s {fast}")
     sep()
-    row(f"🦁 PREDATORS : {pred:<3} (act:{pred_act:<2}) {p_bar}")
-    row(f"🦓 PREYS     : {prey:<3} (act:{prey_act:<2}) {pr_bar}")
+    row(f"🦊 PREDATORS : {pred:<3} (act:{pred_act:<2}) {p_bar}")
+    row(f"🦌 PREYS     : {prey:<3} (act:{prey_act:<2}) {pr_bar}")
     row(f"🌱 GRASS     : {grass:<3} {g_bar}")
     sep()
 
@@ -155,9 +212,9 @@ def render(data: dict):
     row(f"CLIMATE: {clim}")
     row(f"Growth -> Normal: {data.get('grass_growth_normal', 0):<2} | Drought: {data.get('grass_growth_drought', 0):<2}")
     sep()
-    row(f"Min/Max Ener.: 🦁 {data.get('min_pred_energy', 0.0):>5.1f}/{data.get('max_pred_energy', 0.0):<5.1f} | "
-        f"🦓 {data.get('min_prey_energy', 0.0):>5.1f}/{data.get('max_prey_energy', 0.0):<5.1f}")
-    row(f"Births/Deaths: 🦁 {data.get('pred_births', 0)}/{data.get('pred_deaths', 0)}   | 🦓 {data.get('prey_births', 0)}/{data.get('prey_deaths', 0)}")
+    row(f"Min/Max Ener.: 🦊 {data.get('min_pred_energy', 0.0):>5.1f}/{data.get('max_pred_energy', 0.0):<5.1f} | "
+        f"🦌 {data.get('min_prey_energy', 0.0):>5.1f}/{data.get('max_prey_energy', 0.0):<5.1f}")
+    row(f"Births/Deaths: 🦊 {data.get('pred_births', 0)}/{data.get('pred_deaths', 0)}   | 🦌 {data.get('prey_births', 0)}/{data.get('prey_deaths', 0)}")
     sep()
     row(f"[H] Hunger Thresh : {data.get('H', 0):<3} | [R] Reprod Thresh : {data.get('R', 0):<3}")
     bot()
@@ -166,7 +223,7 @@ def render(data: dict):
     print(" Enter command: ", end="", flush=True)
 
 def main():
-    print("Waiting for Environment (SysV MQ).")
+    print("Waiting for Environment (SysV MQ)...")
     mq_to_display = open_message_queue(MQ_ENV_TO_DISPLAY_KEY, retries=None, delay=0.1)
     mq_from_display = open_message_queue(MQ_DISPLAY_TO_ENV_KEY, retries=None, delay=0.1)
 
@@ -180,12 +237,11 @@ def main():
 
     last_print = 0.0
     interval = 1.0
-    print("Simulation started.")
+    print("🎬 Simulation started!")
 
     try:
         while True:
             if stop_event.is_set():
-                # attente END max 2s
                 end_deadline = time.time() + 2.0
                 while time.time() < end_deadline:
                     try:
@@ -213,7 +269,8 @@ def main():
                     render(data)
 
     finally:
-        print("\nBye! 👋")
+        print("\n👋 Bye!")
 
 if __name__ == "__main__":
     main()
+
