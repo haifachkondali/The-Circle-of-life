@@ -1,4 +1,4 @@
-# 🌍 The Circle of Life (PPC)
+# The Circle of Life (PPC)
 
 Simulation **multi-processus** d’un écosystème **prédateurs / proies**, réalisée en Python dans le cadre d’un projet de **Programmation Parallèle et Concurrente**.
 
@@ -10,7 +10,7 @@ Le projet met l’accent sur :
 
 ---
 
-## 🧠 Architecture
+## Architecture
 
 ### Processus
 - **env.py** — *Processus central (autorité)*
@@ -30,7 +30,7 @@ Le projet met l’accent sur :
 
 ---
 
-## 🔗 Mécanismes IPC utilisés
+## Mécanismes IPC utilisés
 
 - **Shared Memory SysV + Semaphore SysV**  
   → Lecture de l’état global (H, R, populations, herbe, vitesse)
@@ -45,7 +45,7 @@ Le projet met l’accent sur :
   → Activation/désactivation de la sécheresse
 
 ---
-## ✅ Prérequis
+## Prérequis
 
 - **Linux / WSL recommandé**
 - **Python 3.10+**
@@ -60,7 +60,7 @@ pip install sysv_ipc
 ```
 ---
 
-## ⚙️ Scénarios disponibles
+## Scénarios disponibles
 
 Les scénarios sont définis dans `config.json`.
 
@@ -72,11 +72,11 @@ Les scénarios sont définis dans `config.json`.
 | **survival**   | Forte pression, famine, extinctions possibles  |
 | **chaos**      | Stress test (performance et robustesse)        |
 
-👉 Un scénario = un **comportement attendu**, pas une simple difficulté.
+Un scénario = un **comportement attendu**, pas une simple difficulté.
 
 ---
 
-## 🔋 Énergie des individus
+## Énergie des individus
 
 - L’énergie **initiale** est définie dans `predator.py` et `prey.py`
 - Lors d’une **reproduction**, l’énergie du nouveau-né est transmise par le parent
@@ -84,13 +84,13 @@ Les scénarios sont définis dans `config.json`.
 
 ---
 
-## 🧪 Tests
+## Tests
 
 - **`test_strategy_5_scenarios.md`**  
   → stratégie de test détaillée pour les 5 scénarios
 
 
-## ▶️ Lancement
+## Lancement
 
 ```bash
 python3 env.py
